@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,7 +8,6 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:file_selector/file_selector.dart' as fs;
-import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 void main() {
@@ -292,6 +292,17 @@ class FinanceStore extends ChangeNotifier {
       }
     }
     return {'income': income, 'expense': expense, 'net': income - expense};
+  }
+
+  Map<String, double> expensesByCategoryForMonth(DateTime month) {
+    final totals = <String, double>{};
+    for (final txn in transactions) {
+      if (txn.type != TransactionType.expense) continue;
+      if (txn.date.year == month.year && txn.date.month == month.month) {
+        totals[txn.category] = (totals[txn.category] ?? 0) + txn.amount;
+      }
+    }
+    return totals;
   }
 
   List<MoneyTxn> monthTxns(DateTime month) => transactions
@@ -1499,6 +1510,15 @@ class MoreScreen extends StatelessWidget {
       ..sort((a, b) => b.dueDate.compareTo(a.dueDate));
     final BorrowItem? recentLoan =
         loansSorted.isNotEmpty ? loansSorted.first : null;
+    final now = DateTime.now();
+    final currentMonth = DateTime(now.year, now.month);
+    final monthlySpend = store.expensesByCategoryForMonth(currentMonth);
+    final topSpendCategory = monthlySpend.entries.isEmpty
+        ? null
+        : (monthlySpend.entries.toList()
+              ..sort((a, b) => b.value.compareTo(a.value)))
+            .first;
+    final df = NumberFormat.simpleCurrency(name: settings.currencyCode);
     final categoryPreview = store.categories.take(8).toList();
 
     return Stack(
@@ -1609,6 +1629,52 @@ class MoreScreen extends StatelessWidget {
                           const _MutedText('No borrowings yet')
                         else
                           _BorrowTile(item: recentLoan),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Card(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => const ReportsPage(),
+                    ),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Text('Reports',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w700, fontSize: 16)),
+                            const Spacer(),
+                            _ViewAllButton(
+                              label: 'Open',
+                              onTap: () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const ReportsPage(),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        if (monthlySpend.isEmpty)
+                          const _MutedText('No expenses recorded this month')
+                        else
+                          Text(
+                            'This month: ${df.format(monthlySpend.values.fold<double>(0, (p, c) => p + c))}${topSpendCategory != null ? ' · Top: ${topSpendCategory.key}' : ''}',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
                       ],
                     ),
                   ),
@@ -1929,6 +1995,219 @@ class _ManageCategoriesPageState extends State<ManageCategoriesPage> {
     if (name.isEmpty) return;
     store.addCategory(name);
     _newCategoryController.clear();
+  }
+}
+
+class ReportsPage extends StatefulWidget {
+  const ReportsPage({super.key});
+
+  @override
+  State<ReportsPage> createState() => _ReportsPageState();
+}
+
+class _ReportsPageState extends State<ReportsPage> {
+  static const _palette = [
+    Color(0xFF0BA5EC),
+    Color(0xFF6366F1),
+    Color(0xFFF97316),
+    Color(0xFF22C55E),
+    Color(0xFFE11D48),
+    Color(0xFF0EA5E9),
+    Color(0xFF8B5CF6),
+    Color(0xFF84CC16),
+  ];
+
+  late DateTime _selectedMonth;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    _selectedMonth = DateTime(now.year, now.month);
+  }
+
+  List<DateTime> _months(FinanceStore store) {
+    final set = <DateTime>{};
+    for (final txn in store.transactions) {
+      set.add(DateTime(txn.date.year, txn.date.month));
+    }
+    if (set.isEmpty) {
+      final now = DateTime.now();
+      set.add(DateTime(now.year, now.month));
+    }
+    final months = set.toList()..sort((a, b) => b.compareTo(a));
+    return months.take(12).toList();
+  }
+
+  List<_CategorySlice> _buildSlices(FinanceStore store, DateTime month) {
+    final totals = store.expensesByCategoryForMonth(month);
+    if (totals.isEmpty) return [];
+    final entries = totals.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final total = entries.fold<double>(0, (sum, e) => sum + e.value);
+    if (total == 0) return [];
+    return [
+      for (var i = 0; i < entries.length; i++)
+        _CategorySlice(
+          category: entries[i].key,
+          amount: entries[i].value,
+          percent: entries[i].value / total,
+          color: _palette[i % _palette.length],
+        ),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = context.watch<FinanceStore>();
+    final settings = context.watch<AppSettings>();
+    final months = _months(store);
+    final selectedMonth =
+        months.contains(_selectedMonth) ? _selectedMonth : months.first;
+    final slices = _buildSlices(store, selectedMonth);
+    final total = slices.fold<double>(0, (sum, s) => sum + s.amount);
+    final df = NumberFormat.simpleCurrency(name: settings.currencyCode);
+    final monthLabel = DateFormat('MMM yyyy').format(selectedMonth);
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Reports')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text('Spending by category',
+                    style: Theme.of(context)
+                        .textTheme
+                        .titleMedium
+                        ?.copyWith(fontWeight: FontWeight.bold)),
+              ),
+              DropdownButton<DateTime>(
+                value: selectedMonth,
+                items: months
+                    .map(
+                      (m) => DropdownMenuItem(
+                        value: m,
+                        child: Text(DateFormat('MMM yyyy').format(m)),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (val) {
+                  if (val != null) setState(() => _selectedMonth = val);
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: slices.isEmpty
+                  ? const _MutedText('No expenses for this month yet')
+                  : Column(
+                      children: [
+                        SizedBox(
+                          height: 240,
+                          child: _PieChart(slices: slices),
+                        ),
+                        const SizedBox(height: 12),
+                        Text('$monthLabel total: ${df.format(total)}',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyLarge
+                                ?.copyWith(fontWeight: FontWeight.w700)),
+                      ],
+                    ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          if (slices.isNotEmpty)
+            Card(
+              child: Column(
+                children: slices
+                    .map(
+                      (s) => ListTile(
+                        leading: CircleAvatar(
+                          backgroundColor: s.color,
+                          radius: 12,
+                        ),
+                        title: Text(s.category,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w700)),
+                        subtitle:
+                            Text('${(s.percent * 100).toStringAsFixed(1)}%'),
+                        trailing: Text(df.format(s.amount),
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(fontWeight: FontWeight.bold)),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CategorySlice {
+  _CategorySlice({
+    required this.category,
+    required this.amount,
+    required this.percent,
+    required this.color,
+  });
+
+  final String category;
+  final double amount;
+  final double percent;
+  final Color color;
+}
+
+class _PieChart extends StatelessWidget {
+  const _PieChart({required this.slices});
+
+  final List<_CategorySlice> slices;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      painter: _PiePainter(slices: slices),
+      child: const Center(),
+    );
+  }
+}
+
+class _PiePainter extends CustomPainter {
+  _PiePainter({required this.slices});
+
+  final List<_CategorySlice> slices;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (slices.isEmpty) return;
+
+    final radius = math.min(size.width, size.height) / 2;
+    final rect =
+        Rect.fromCircle(center: size.center(Offset.zero), radius: radius);
+    var startAngle = -math.pi / 2;
+
+    for (final slice in slices) {
+      final sweep = 2 * math.pi * slice.percent;
+      final paint = Paint()
+        ..color = slice.color
+        ..style = PaintingStyle.fill;
+      canvas.drawArc(rect, startAngle, sweep, true, paint);
+      startAngle += sweep;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _PiePainter oldDelegate) {
+    return oldDelegate.slices != slices;
   }
 }
 
